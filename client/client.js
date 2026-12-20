@@ -303,7 +303,6 @@ body[data-ds-dark-theme] .${CSS_PREFIX}-guide-hero{color:var(--dsw-static-neutra
 
       const slots = ctx.get('slots')
       if (slots === undefined) return
-      const conversationService = ctx.get('conversation')
 
       // 跨组件唤起菜单（header 按钮与「开始」页入口共用同一个弹层）
       const menuOpenListeners = new Set()
@@ -336,14 +335,35 @@ body[data-ds-dark-theme] .${CSS_PREFIX}-guide-hero{color:var(--dsw-static-neutra
       }
 
       // 截图并像粘贴图片一样塞进聊天输入框（菜单里的面板与标签页面板共用）
-      async function addShotToChat(sn, inputActions) {
-        if (!inputActions || !inputActions.addImages) return { ok: false, error: T('shot.noInput') }
+      async function addShotToChat(sn, inputActions, sessionId, uploadImages) {
+        const canAddNew = !!(inputActions && typeof inputActions.addAttachments === 'function')
+        const canAddOld = !!(inputActions && typeof inputActions.addImages === 'function')
+        if (!canAddNew && !canAddOld) return { ok: false, error: T('shot.noInput') }
+        let conversationService = null
+        try { conversationService = ctx.get('conversation') } catch (e) {}
         if (!conversationService) return { ok: false, error: T('shot.noConversation') }
         const r = await rpc('shot:capture', { sn: sn })
         if (!r || !r.ok || !r.base64) return { ok: false, error: T('shot.captureFailed', { msg: (r && r.error) || T('common.unknown') }) }
         const mediaType = r.mediaType || 'image/jpeg'
         const ext = mediaType === 'image/png' ? 'png' : 'jpeg'
         const file = new File([base64ToBytes(r.base64)], 'dsh-scrcpy-shot.' + ext, { type: mediaType })
+        if (canAddNew) {
+          if (!sessionId) return { ok: false, error: T('shot.noConversation') }
+          if (typeof conversationService.createDrafts !== 'function') return { ok: false, error: T('shot.addFailed') }
+          let drafts = null
+          try {
+            drafts = conversationService.createDrafts(sessionId, [file], uploadImages !== false)
+          } catch (e) {
+            return { ok: false, error: T('shot.addFailed') + ' · ' + String((e && e.message) || e) }
+          }
+          if (!drafts || !drafts.length) return { ok: false, error: T('shot.addFailed') }
+          if (!inputActions.addAttachments(drafts.map(function (d) { return d.id }))) {
+            try { conversationService.releaseDraftAttachments(drafts) } catch (e) {}
+            return { ok: false, error: T('shot.busy') }
+          }
+          return { ok: true }
+        }
+        // 兼容旧版 DSH（只有 addImages / createDraftImages 的接口）
         const images = conversationService.createDraftImages([file])
         if (!images || !images.length) return { ok: false, error: T('shot.addFailed') }
         if (!inputActions.addImages(images.map(function (img) { return img.id }))) {
@@ -1290,6 +1310,7 @@ body[data-ds-dark-theme] .${CSS_PREFIX}-guide-hero{color:var(--dsw-static-neutra
         const [inputOn, setInputOn] = React.useState(false)
         const [inputFocus, setInputFocus] = React.useState(false)
         const [inputMsg, setInputMsg] = React.useState('')
+        const [shotMsg, setShotMsg] = React.useState('')
         const inputRef = React.useRef(null)
         const composingRef = React.useRef(false)
         const inputText = !!(caps && caps.inputText)
@@ -1424,7 +1445,15 @@ body[data-ds-dark-theme] .${CSS_PREFIX}-guide-hero{color:var(--dsw-static-neutra
             }, props.wireless
               ? T('panel.wirelessShort', { s: props.scale ? (props.scale === 1 ? T('cfg.scaleFull') : ('1/' + props.scale)) : '—' })
               : T('panel.wiredShort', { s: props.scale ? (props.scale === 1 ? T('cfg.scaleFull') : ('1/' + props.scale)) : '—' })),
-            h('button', { className: CSS_PREFIX + '-btn-sm ' + CSS_PREFIX + '-shot-btn', title: T('panel.shotTitle'), onClick: function () { if (onAddShotToChat) onAddShotToChat(sn) } }, T('panel.shot')),
+            h('button', { className: CSS_PREFIX + '-btn-sm ' + CSS_PREFIX + '-shot-btn', title: T('panel.shotTitle'), onClick: function () {
+              if (!onAddShotToChat) return
+              setShotMsg('')
+              Promise.resolve(onAddShotToChat(sn)).then(function (r) {
+                if (!r || !r.ok) setShotMsg((r && r.error) || T('notice.shotFailed'))
+              }).catch(function (err) {
+                setShotMsg(T('notice.shotFailed') + ' · ' + String((err && err.message) || err))
+              })
+            } }, T('panel.shot')),
             h('button', { className: CSS_PREFIX + '-btn-sm', title: T('panel.settingsTitle'), onClick: function () { setSettingsOpen(true) } }, T('panel.settings')),
             h('button', { className: CSS_PREFIX + '-btn-sm', onClick: disconnect }, T('menu.disconnect')),
           ),
@@ -1446,6 +1475,7 @@ body[data-ds-dark-theme] .${CSS_PREFIX}-guide-hero{color:var(--dsw-static-neutra
               h('span', { className: CSS_PREFIX + '-hint', title: inputText ? T('panel.inTitle') : '', style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, inputState),
             ),
             inputMsg ? h('div', { className: CSS_PREFIX + '-hint', style: { flexBasis: '100%', whiteSpace: 'normal', wordBreak: 'break-word', color: 'var(--dsw-alias-state-error-primary, #ec1313)' } }, inputMsg) : null,
+            shotMsg ? h('div', { className: CSS_PREFIX + '-hint', style: { flexBasis: '100%', whiteSpace: 'normal', wordBreak: 'break-word', color: 'var(--dsw-alias-state-error-primary, #ec1313)' } }, shotMsg) : null,
           ),
           sinkEl,
           h('div', { className: CSS_PREFIX + '-screen', ref: screenRef },
@@ -1718,6 +1748,10 @@ body[data-ds-dark-theme] .${CSS_PREFIX}-guide-hero{color:var(--dsw-static-neutra
         const { sessions, docks, shotMode, ctlMode, keyMode, inputMode } = useSessionStore()
         useLocaleRev()   // DSH 换语言时重渲染（t() 读的是调用时的活动语言）
         const inputActions = props && props.inputActions
+        const sessionId = props && props.sessionId
+        const uploadImages = (props && typeof props.useSession === 'function')
+          ? props.useSession(function (s) { return !s || s.subagent === null })
+          : true
         const canUseTab = !!(tabsRegistry && sidebarRight) && !tabBroken
 
         React.useEffect(function () {
@@ -1849,11 +1883,15 @@ body[data-ds-dark-theme] .${CSS_PREFIX}-guide-hero{color:var(--dsw-static-neutra
 
         async function handleAddShotToChat(sn) {
           setError(''); setNotice('')
+          let r
           try {
-            const r = await addShotToChat(sn, inputActions)
-            if (r && r.ok) setNotice(T('notice.shotAdded'))
-            else setError((r && r.error) || T('notice.shotFailed'))
-          } catch (err) { setError(T('notice.shotFailed') + ' · ' + String((err && err.message) || err)) }
+            r = await addShotToChat(sn, inputActions, sessionId, uploadImages)
+          } catch (err) {
+            r = { ok: false, error: T('notice.shotFailed') + ' · ' + String((err && err.message) || err) }
+          }
+          if (r && r.ok) setNotice(T('notice.shotAdded'))
+          else setError((r && r.error) || T('notice.shotFailed'))
+          return r
         }
 
         const icon = h('svg', { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: '1.4', strokeLinecap: 'round', strokeLinejoin: 'round', style: { width: 13, height: 13 } },
